@@ -72,6 +72,23 @@ class AdDetector(private val service: AccessibilityService) {
         private const val WATCHDOG_MIN_IDLE_MS = 2_500L
         /** “闸门未通过”日志的节流间隔（内容变化事件每秒十几次，不能每条都打） */
         private const val GATE_LOG_INTERVAL_MS = 3_000L
+        /**
+         * 上滑手势的起点/终点（占屏高比例）与时长。
+         *
+         * 2026-11-16 用户反馈：“划了一下但没到下一集 / 没关掉广告” —— 页面只是滚了一下就回弹。
+         * 当时参数是 `0.75h → 0.25h`（80% 屏高距离的 50%）+ 250ms → 2.00 屏高/秒，
+         * 两个翻页阈值（位移 + 速度）里**位移偏小**。旁证：11-11 日志里同一条广告
+         * 8 秒内划了 9 次（retry#2..#9）才成功，即真机上本就偏弱，被“链式补扫”掩盖了。
+         *
+         * 改后：`0.85h → 0.15h`（70% 屏高）+ 300ms → 2.33 屏高/秒，位移 +40%、速度 +17%。
+         * **刻意不加长时长**：红果“上滑继续看短剧”认的是 fling，拉长时长会降速度而不被识别。
+         */
+        private const val SWIPE_UP_FROM_Y_FRAC = 0.85f
+        private const val SWIPE_UP_TO_Y_FRAC = 0.15f
+        private const val SWIPE_DURATION_MS = 300L
+        /** 横划使用的起点/终点（占屏宽比例），数值沿用历史值未变 */
+        private const val SWIPE_H_FROM_X_FRAC = 0.2f
+        private const val SWIPE_H_TO_X_FRAC = 0.8f
 
         /**
          * 悬浮球正在被拖动：拖动期间暂停广告检测，避免检测占用主线程导致拖动卡顿。
@@ -916,15 +933,11 @@ class AdDetector(private val service: AccessibilityService) {
     private fun perform(action: AdAction): Boolean {
         return when (action.type) {
             AdActionType.CLICK -> {
-                val node = action.node ?: return false
-                // 拒绝“整屏级”点击目标：那几乎都是广告创意/整页容器，点它等于点进落地页/直播间
-                // （2026-10-23 用户反馈某些直播类广告会“过几秒点进去”）。
-                if (isOversizedClickTarget(node)) return false
-                try {
-                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                } catch (_: Throwable) {
-                    false
-                }
+                // 2026-12-18：彻底停用点击动作，只保留滑动。
+                // 特殊广告里“跳过/关闭”文字可能挂在可点击的创意卡片上（findClickable 取祖先节点），
+                // 点击会进入落地页/直播间；核心判据链全部靠滑动，点击不是必需动作。
+                Log.i(TAG, "点击动作已停用，未执行：${action.reason}")
+                false
             }
             AdActionType.SWIPE_UP -> swipe(up = true)
             AdActionType.SWIPE_DOWN -> swipe(up = false)
@@ -1131,18 +1144,30 @@ class AdDetector(private val service: AccessibilityService) {
         val h = dm.heightPixels
         val path = Path()
         if (horizontal) {
-            val fromX = if (toRight) w * 0.2f else w * 0.8f
-            val toX = if (toRight) w * 0.8f else w * 0.2f
+            val fromX = if (toRight) w * SWIPE_H_FROM_X_FRAC else w * SWIPE_H_TO_X_FRAC
+            val toX = if (toRight) w * SWIPE_H_TO_X_FRAC else w * SWIPE_H_FROM_X_FRAC
             path.moveTo(fromX, h * 0.5f)
             path.lineTo(toX, h * 0.5f)
+            Log.i(
+                TAG,
+                "swipe: display=${w}x$h 横划 (${fromX.toInt()},${(h * 0.5f).toInt()})->" +
+                    "(${toX.toInt()},${(h * 0.5f).toInt()}) duration=${SWIPE_DURATION_MS}ms",
+            )
         } else {
-            val fromY = if (up) h * 0.75f else h * 0.25f
-            val toY = if (up) h * 0.25f else h * 0.75f
-            path.moveTo(w * 0.5f, fromY)
-            path.lineTo(w * 0.5f, toY)
-            Log.i(TAG, "swipe: display=${w}x$h path=(${w * 0.5f},$fromY)->(${w * 0.5f},$toY)")
+            val fromY = if (up) h * SWIPE_UP_FROM_Y_FRAC else h * SWIPE_UP_TO_Y_FRAC
+            val toY = if (up) h * SWIPE_UP_TO_Y_FRAC else h * SWIPE_UP_FROM_Y_FRAC
+            val x = w * 0.5f
+            path.moveTo(x, fromY)
+            path.lineTo(x, toY)
+            val distPct = ((fromY - toY) * 100f / h).toInt()
+            Log.i(
+                TAG,
+                "swipe: display=${w}x$h ${if (up) "上" else "下"}划 " +
+                    "(${x.toInt()},${fromY.toInt()})->(${x.toInt()},${toY.toInt()}) " +
+                    "dist=${if (distPct < 0) -distPct else distPct}% 屏高 duration=${SWIPE_DURATION_MS}ms",
+            )
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 250)
+        val stroke = GestureDescription.StrokeDescription(path, 0, SWIPE_DURATION_MS)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return service.dispatchGesture(gesture, null, null)
     }
