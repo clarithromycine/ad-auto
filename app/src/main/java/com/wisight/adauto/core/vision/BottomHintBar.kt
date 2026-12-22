@@ -1,5 +1,7 @@
 package com.wisight.adauto.core.vision
 
+import kotlin.math.abs
+
 /**
  * 底部「∧ 上滑继续看短剧」提示栏的视觉判据（截图 + 亮度统计，不做 OCR）。
  *
@@ -81,14 +83,62 @@ data class HintBarEvidence(
 /**
  * 判断画面底部是否存在「∧ 上滑继续看短剧」那种**纯黑底 + 居中白字**的提示栏。
  *
- * 算法（自底向上，单遍）：
- * 1. 逐行统计暗像素（亮度<70）与亮像素（亮度>200）占比；
- * 2. 只要该行暗占比 ≥ [HINT_BAR_ROW_DARK_MIN] 就并入提示栏，否则说明栏顶到了；
- * 3. 校验栏高/黑底/白字占比/白字横向跨度与中心。
+ * 算法（自底向上）：
+ * 1. 在屏底识别系统手势横条，有则从横条上方开始扫描；
+ * 2. 逐行统计暗像素（亮度<70）与亮像素（亮度>200），遇到非暗行时停止。
+ *    识别到手势条时，也可用白字上方的纯黑留白确定栏顶；
+ * 3. 校验栏高、黑底、白字占比、白字横向跨度与中心。
  *
  * 纯函数：不持有状态、不碰 `android.graphics`，输入是尺寸 + 逐行像素。
  */
 object BottomHintBar {
+
+    /**
+     * 手势条是贴近屏底的细横线：居中、灰白、内部近似纯色，两侧为暗底。
+     * 返回横线的顶边，作为提示栏扫描的下边界。
+     */
+    private fun gestureHandleTop(width: Int, height: Int, rows: RowSource, row: IntArray): Int {
+        val minWidth = width * 0.12f
+        val maxWidth = width * 0.40f
+        val maxHeight = (height * 0.01f).toInt()
+        var bottom = height
+        var top = height
+        for (y in height - 1 downTo height - (height * 0.03f).toInt()) {
+            rows.readRow(y, row)
+            var left = width / 2
+            var right = left
+            val center = row[left]
+            val gray = center and 0xff
+            if (gray >= 96 && matchesHandleShade(center, gray)) {
+                while (left > 0 && matchesHandleShade(row[left - 1], gray)) left--
+                while (right < width - 1 && matchesHandleShade(row[right + 1], gray)) right++
+            }
+            val length = right - left + 1
+            val isHandleRow = length >= minWidth && length <= maxWidth &&
+                abs((left + right) / 2f - width / 2f) <= width * 0.03f &&
+                (0 until width step HINT_BAR_SAMPLE_STEP).all { x ->
+                    x in left..right || luma(row[x]) < 70f
+                }
+            if (isHandleRow) {
+                if (bottom == height) bottom = y
+                top = y
+            } else if (top != height) {
+                val thickness = bottom - top + 1
+                return if (thickness in 2..maxHeight && bottom < height - 1) top else height
+            }
+        }
+        return height
+    }
+
+    private fun matchesHandleShade(pixel: Int, gray: Int): Boolean =
+        abs(((pixel shr 16) and 0xff) - gray) <= 16 &&
+            abs(((pixel shr 8) and 0xff) - gray) <= 16 &&
+            abs((pixel and 0xff) - gray) <= 16
+
+    private fun luma(pixel: Int): Float =
+        0.299f * ((pixel shr 16) and 0xff) +
+            0.587f * ((pixel shr 8) and 0xff) +
+            0.114f * (pixel and 0xff)
 
     fun detect(width: Int, height: Int, rows: RowSource): HintBarEvidence {
         if (width <= 0 || height <= 0) return HintBarEvidence.failure("截图尺寸异常")
@@ -101,24 +151,26 @@ object BottomHintBar {
         var brightCells = 0
         var minBx = Int.MAX_VALUE
         var maxBx = -1
-        var bandTop = h
+        val bandBottom = gestureHandleTop(w, h, rows, row)
+        var bandTop = bandBottom
+        var blankRows = 0
+        val minBlankRows = (h * 0.008f / step).toInt().coerceAtLeast(2)
         // 栏高上限对应的行数：超过就停（也顺带避免整屏黑时白扫一遍）
         val maxBandPx = (h * HINT_BAR_MAX_HEIGHT_FRAC).toInt()
-        var y = h - 1
-        while (y >= 0 && h - y <= maxBandPx) {
+        var y = bandBottom - 1
+        while (y >= 0 && bandBottom - y <= maxBandPx) {
             rows.readRow(y, row)
             var rowDark = 0
             var rowN = 0
             var rowBright = 0
+            var rowNearBlack = 0
             var rowMinBx = Int.MAX_VALUE
             var rowMaxBx = -1
             for (x in 0 until w step step) {
                 val c = row[x]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                val lum = luma(c)
                 rowN++
+                if (lum < 16f) rowNearBlack++
                 if (lum < 70f) {
                     rowDark++
                 } else if (lum > 200f) {
@@ -131,6 +183,15 @@ object BottomHintBar {
             // 否则把栏顶上方那行彩色内容的亮像素也算进来，会让“白字跨度”爆到 0.5+，
             // 把真正的提示栏判成 miss（2026-11-07 样本复刻时实测到的 bug）。
             if (rowN == 0 || rowDark.toFloat() / rowN < HINT_BAR_ROW_DARK_MIN) break
+            // 确认手势条后，提示文字上方的纯黑留白也能分隔提示栏和偏暗的创意。
+            if (bandBottom < h && brightCells > 0) {
+                if (rowNearBlack.toFloat() / rowN >= 0.98f) {
+                    blankRows++
+                } else {
+                    if (blankRows >= minBlankRows) break
+                    blankRows = 0
+                }
+            }
             darkCells += rowDark
             brightCells += rowBright
             if (rowMaxBx > rowMinBx) {
@@ -142,7 +203,7 @@ object BottomHintBar {
             y -= step
         }
         if (cells == 0) return HintBarEvidence.failure("底部无黑色栏")
-        val bandH = h - bandTop
+        val bandH = bandBottom - bandTop
         val hFrac = bandH.toFloat() / h
         val darkFrac = darkCells.toFloat() / cells
         val brightFrac = brightCells.toFloat() / cells
@@ -158,7 +219,7 @@ object BottomHintBar {
         var topBucketCount = 0
         var distinctBuckets = 0
         var yy = bandTop
-        while (yy < h) {
+        while (yy < bandBottom) {
             rows.readRow(yy, row)
             for (x in 0 until w step step) {
                 val c = row[x]

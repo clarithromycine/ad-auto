@@ -101,6 +101,31 @@ class PixelSignalCorpusTest {
         assertEquals(1, ev.distinctBuckets)
     }
 
+    @Test
+    fun hintBarAboveGestureHandleAndBelowDarkCreative() {
+        val width = 1000
+        val height = 2000
+        val pixels = IntArray(width * height) { 0xff000000.toInt() }
+        fun fill(left: Int, top: Int, right: Int, bottom: Int, color: Int) {
+            for (y in top until bottom) {
+                pixels.fill(color, y * width + left, y * width + right)
+            }
+        }
+        fill(0, 0, width, 1810, 0xff282828.toInt())
+        fill(40, 1780, 130, 1800, -1)
+        fill(355, 1976, 645, 1982, 0xff808080.toInt())
+        val rows = rowSourceOf(pixels, width)
+
+        assertTrue(!BottomHintBar.detect(width, height, rows).hit)
+
+        for (i in 0 until 8) {
+            fill(376 + 32 * i, 1880, 388 + 32 * i, 1900, -1)
+        }
+        val evidence = BottomHintBar.detect(width, height, rows)
+        assertTrue(evidence.describe(), evidence.hit)
+        assertEquals(0.0825f, evidence.bandHeightFrac, 0.002f)
+    }
+
     /** 信箱：竖屏素材带很窄、两侧是有内容的模糊填充。 */
     @Test
     fun pillarboxGeometryMatchesCalibrationSample() {
