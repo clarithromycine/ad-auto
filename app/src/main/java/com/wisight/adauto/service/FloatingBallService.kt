@@ -9,6 +9,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -90,8 +92,9 @@ class FloatingBallService : Service() {
         }
     }
 
-    private var initialX = 0
-    private var initialY = 0
+    private val horizontal = BallAxis()
+    private val vertical = BallAxis()
+    private var touching = false
     private var initialTouchX = 0f
     private var initialTouchY = 0f
     private var moved = false
@@ -127,6 +130,7 @@ class FloatingBallService : Service() {
     }
 
     override fun onDestroy() {
+        cancelPendingLongPress()
         hideDebugOverlay()
         removeBall()
         instance = null
@@ -153,7 +157,7 @@ class FloatingBallService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             x = dp(12)
             y = dp(90)
         }
@@ -162,15 +166,43 @@ class FloatingBallService : Service() {
         // 注意：OnTouchListener 对事件返回 true 会跳过 View.onTouchEvent，导致
         // setOnLongClickListener 永不触发；因此长按检测在 buildTouchListener 内手动实现。
         view.setOnTouchListener(buildTouchListener(view, params))
+        // 全屏视频与设置页的系统栏不同，即使方向不变，可用区域也会变化。
+        view.setOnApplyWindowInsetsListener { v, insets ->
+            v.postOnAnimation { resizeBall(v, params) }
+            v.onApplyWindowInsets(insets)
+        }
 
         try {
             windowManager.addView(view, params)
             ballView = view
             layoutParams = params
+            view.post { resizeBall(view, params) }
             updateBallStyle()
         } catch (_: Exception) {
             stopSelf()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val view = ballView ?: return
+        val params = layoutParams ?: return
+        cancelPendingLongPress()
+        // 等窗口应用新方向和系统栏边距，再按旧位置比例重排。
+        view.postOnAnimation { resizeBall(view, params) }
+    }
+
+    private fun resizeBall(view: View, params: WindowManager.LayoutParams) {
+        if (!view.isAttachedToWindow || touching) return
+        val frame = Rect()
+        view.getWindowVisibleDisplayFrame(frame)
+        if (frame.isEmpty) return
+        val x = horizontal.resize(frame.width(), params.width, params.x)
+        val y = vertical.resize(frame.height(), params.height, params.y)
+        if (params.x == x && params.y == y) return
+        params.x = x
+        params.y = y
+        windowManager.updateViewLayout(view, params)
     }
 
     private fun buildTouchListener(view: View, params: WindowManager.LayoutParams) =
@@ -178,13 +210,19 @@ class FloatingBallService : Service() {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     longPressed = false
-                    initialX = params.x
-                    initialY = params.y
+                    touching = true
+                    val frame = Rect()
+                    view.getWindowVisibleDisplayFrame(frame)
+                    val location = IntArray(2)
+                    view.getLocationOnScreen(location)
+                    horizontal.begin(frame.width(), params.width, location[0] - frame.left, event.rawX)
+                    vertical.begin(frame.height(), params.height, location[1] - frame.top, event.rawY)
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
-                    AdDetector.isDragging = false
-                    Log.d(TAG, "touch down at ${event.rawX.toInt()},${event.rawY.toInt()}")
+                    // DOWN 就暂停，防止检测线程在手指移动超过 slop 前派发手势。
+                    AdDetector.isDragging = true
+                    Log.d(TAG, "ball down frame=$frame location=${location.contentToString()} offset=${params.x},${params.y}")
                     longPressHandler.postDelayed(
                         longPressRunnable,
                         ViewConfiguration.getLongPressTimeout().toLong(),
@@ -192,32 +230,40 @@ class FloatingBallService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!touching) return@OnTouchListener true
                     val dx = event.rawX - initialTouchX
                     val dy = event.rawY - initialTouchY
                     if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         moved = true
                         longPressHandler.removeCallbacks(longPressRunnable)
-                        // 真正开始拖动：暂停广告检测，保证拖动流畅
-                        AdDetector.isDragging = true
                     }
                     // 无论是否超过 slop 都跟随手指移动：避免刚按下拖动时有“死区”延迟
                     // （slop 只用于区分“点击 vs 拖动”，不影响跟手）
-                    params.x = (initialX + dx).toInt()
-                    params.y = (initialY + dy).toInt()
+                    params.x = horizontal.move(event.rawX)
+                    params.y = vertical.move(event.rawY)
                     windowManager.updateViewLayout(view, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (!touching) return@OnTouchListener true
+                    touching = false
                     longPressHandler.removeCallbacks(longPressRunnable)
                     if (moved) {
+                        // 最后一个 MOVE 可能比抬指早一帧。
+                        params.x = horizontal.move(event.rawX)
+                        params.y = vertical.move(event.rawY)
+                        windowManager.updateViewLayout(view, params)
+                    }
+                    AdDetector.isDragging = false
+                    if (moved) {
                         // 拖动结束：恢复检测并补扫一次，避免拖动期间漏掉广告
-                        AdDetector.isDragging = false
                         AdSkipAccessibilityService.instance?.scanOnce { }
                     }
                     if (!moved && !longPressed) onBallTap()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    touching = false
                     longPressHandler.removeCallbacks(longPressRunnable)
                     longPressed = false
                     AdDetector.isDragging = false
@@ -548,6 +594,7 @@ class FloatingBallService : Service() {
      * 防止通知栏手势把 isDragging 卡在 true 导致后续不再检测。
      */
     fun cancelPendingLongPress() {
+        touching = false
         longPressHandler.removeCallbacks(longPressRunnable)
         longPressed = false
         moved = false

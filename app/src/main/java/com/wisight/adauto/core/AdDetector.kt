@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -91,15 +92,43 @@ class AdDetector(private val service: AccessibilityService) {
         private const val SWIPE_H_TO_X_FRAC = 0.8f
 
         /**
-         * 悬浮球正在被拖动：拖动期间暂停广告检测，避免检测占用主线程导致拖动卡顿。
+         * 悬浮球正在被拖动：拖动期间暂停广告检测，避免自动手势打断触摸。
          * 拖动结束后由悬浮球触发一次补扫。
          */
         @Volatile
         var isDragging = false
+            set(value) {
+                if (value) generation.incrementAndGet()
+                field = value
+            }
+
+        // 窗口切换或触摸开始前采集的节点，即使阻塞结束后手指已松开，也不能再用于滑动。
+        private val generation = java.util.concurrent.atomic.AtomicLong()
+        private const val MAX_SCAN_AGE_MS = 1500L
+
+        // 截图回调由系统异步投递，服务重连后仍可能送达，复用进程内的单线程。
+        private val probeExecutor = Executors.newSingleThreadExecutor()
     }
 
-    /** 延迟重扫 / 倒计时等待的调度器（主线程） */
-    private val handler = Handler(Looper.getMainLooper())
+    // 无障碍 IPC 可能阻塞数秒。事件、补扫和看门狗共享一个串行队列，避免并发修改检测状态。
+    private val worker = HandlerThread("AdAutoScan").apply { start() }
+    private val handler = Handler(worker.looper)
+    private val main = Handler(Looper.getMainLooper())
+    private val events = PendingScan()
+    @Volatile private var closed = false
+    private var scanGeneration = 0L
+
+    private fun invalidScan() = closed || isDragging || scanGeneration != generation.get() ||
+        SystemClock.uptimeMillis() - lastDetectAt > MAX_SCAN_AGE_MS
+
+    private fun runScan(block: () -> Unit) {
+        if (closed || isDragging) return
+        try {
+            block()
+        } catch (e: Exception) {
+            Log.w(TAG, "检测失败，等待下一轮", e)
+        }
+    }
     private var retryPending = false
     /**
      * 倒计时等待的截止时刻（uptimeMillis）：进入倒计时后，滑动会一直推迟到这个时刻才执行。
@@ -130,7 +159,7 @@ class AdDetector(private val service: AccessibilityService) {
     private val retryRunnable = Runnable {
         retryPending = false
         if (detectionEnabled()) {
-            detectAndAct(isWindowStateChange = false)
+            runScan { detectAndAct(isWindowStateChange = false) }
         }
     }
 
@@ -145,8 +174,6 @@ class AdDetector(private val service: AccessibilityService) {
     /** 稀疏树 / 直播渲染视图的 800ms 持久化确认 */
     private val sparseGate = PersistenceGate()
     private val liveGate = PersistenceGate()
-    /** 截图探测用的单线程执行器（像素统计不能放主线程） */
-    private val probeExecutor = Executors.newSingleThreadExecutor()
     /** 截图探测的传输层 + 轮询预算（节流 / 飞行中 / 结果新鲜度 / 降频） */
     private val probe = ScreenshotProbe()
     /** 三条截图判据的数据表 + 裁决器（信箱 → 橙色 → 提示栏） */
@@ -177,23 +204,20 @@ class AdDetector(private val service: AccessibilityService) {
      */
     private fun actionAllowed(): Boolean = SettingsManager.adSkipEnabled
 
-    fun onAccessibilityEvent(event: AccessibilityEvent) {
-        if (!detectionEnabled()) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                Log.d(TAG, "自动跳过已关闭且未开调试浮层，界面变化不检测")
-            }
-            return
+    // 只传事件类型，不把系统借出的 AccessibilityEvent 带到后台。
+    fun onAccessibilityEvent(type: Int) {
+        val changed = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (!changed && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
+        if (changed) generation.incrementAndGet()
+        if (closed || !detectionEnabled() || isDragging) return
+        if (events.offer(changed)) handler.post {
+            val windowChanged = events.take()
+            runScan { if (detectionEnabled()) handleEvent(windowChanged) }
         }
-        val type = event.eventType
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        ) return
-        // 拖动悬浮球期间不检测，避免占用主线程
-        if (isDragging) return
+    }
 
-        // 窗口切换时打印窗口结构，用于排查“穿山甲广告窗口”的可检测特征
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            logWindows()
+    private fun handleEvent(windowChanged: Boolean) {
+        if (windowChanged) {
             // 新窗口 = 新上下文：重置倒计时等待/暂停流程状态，避免跨广告沿用旧状态
             countdownDeadlineAt = 0L
             lastParsedSeconds = -1
@@ -210,31 +234,19 @@ class AdDetector(private val service: AccessibilityService) {
 
         // 内容变化事件非常频繁，做节流
         val now = SystemClock.uptimeMillis()
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - cooldown.lastActionAt < 300) return
+        if (!windowChanged && now - cooldown.lastActionAt < 300) return
 
-        detectAndAct(isWindowStateChange = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+        detectAndAct(isWindowStateChange = windowChanged)
     }
 
     /** 打印当前所有无障碍窗口的结构，排查广告窗口特征 */
-    private fun logWindows() {
-        try {
-            val wins = service.windows
-            val sb = StringBuilder("windows[${wins.size}]:")
-            for (w in wins) {
-                val root = w.root
-                val pkg = root?.packageName?.toString().orEmpty()
-                val cls = root?.className?.toString().orEmpty()
-                sb.append(" {t=${w.type},a=${w.isActive},pkg=$pkg,cls=$cls}")
-            }
-            Log.i(TAG, sb.toString())
-        } catch (t: Throwable) {
-            Log.w(TAG, "logWindows failed: $t")
-        }
-    }
-
     /** 供“立即检测”按钮调用 */
     fun scanOnce(onResult: (String) -> Unit = {}) {
-        detectAndAct(onResult)
+        handler.post {
+            runScan {
+                detectAndAct(onResult = { result -> main.post { if (!closed) onResult(result) } })
+            }
+        }
     }
 
     /**
@@ -247,8 +259,11 @@ class AdDetector(private val service: AccessibilityService) {
         handler.postDelayed(watchdogRunnable, WATCHDOG_MS)
     }
 
-    fun stopWatchdog() {
-        handler.removeCallbacks(watchdogRunnable)
+    fun close() {
+        closed = true
+        handler.removeCallbacksAndMessages(null)
+        main.removeCallbacksAndMessages(null)
+        worker.quit()
     }
 
     private val watchdogRunnable = object : Runnable {
@@ -263,7 +278,7 @@ class AdDetector(private val service: AccessibilityService) {
             } catch (t: Throwable) {
                 Log.w(TAG, "看门狗检测异常: $t")
             } finally {
-                handler.postDelayed(this, WATCHDOG_MS)
+                if (!closed) handler.postDelayed(this, WATCHDOG_MS)
             }
         }
     }
@@ -289,36 +304,19 @@ class AdDetector(private val service: AccessibilityService) {
         DebugTrace.update(if (traceBase.isEmpty()) outcome else "$traceBase\n$outcome")
     }
 
-    /** 当前所有无障碍窗口的简要结构（排查“前台包名为空”用） */
-    private fun windowSummary(): String {
-        return try {
-            val ws = service.windows
-            val sb = StringBuilder("windows=${ws.size}")
-            for (w in ws) {
-                val root = w.root
-                val pkg = root?.packageName?.toString().orEmpty()
-                val cls = root?.className?.toString()?.substringAfterLast('.') ?: "-"
-                sb.append(" {t=").append(w.type)
-                    .append(",a=").append(w.isActive)
-                    .append(",pkg=").append(if (pkg.isEmpty()) "-" else pkg)
-                    .append(",cls=").append(cls)
-                    .append("}")
-            }
-            sb.toString()
-        } catch (t: Throwable) {
-            "windows 读取失败: $t"
-        }
-    }
-
     private fun detectAndAct(onResult: (String) -> Unit = {}, isWindowStateChange: Boolean = false) {
         // 拖动悬浮球期间暂停检测，保证拖动流畅；结束后由悬浮球补扫一次
-        if (isDragging) return
+        scanGeneration = generation.get()
+        if (closed || isDragging) return
         lastDetectAt = SystemClock.uptimeMillis()
         // 前台应用包名：先排除我们自己（设置页里含“自动跳过/广告快跳”等文字，会被误判成广告）。
         // 例如在设置页打开开关会触发界面变化事件，若不排除就会点到自己界面上的“跳过”/“关闭”。
-        val fgPkg = foregroundPackage()
+        val windows = try { service.windows } catch (_: Exception) { emptyList() }
+        val roots = WindowRoots(windows)
+        val fgPkg = roots.foregroundPackage()
+        if (invalidScan()) return
         if (fgPkg == null) {
-            logGate("前台包名为空（可能是锁屏/全屏视频/平板多窗口）→ ${windowSummary()}")
+            logGate("前台包名为空（可能是锁屏/全屏视频/平板多窗口）→ windows=${windows.size}")
             onResult("无障碍服务尚未就绪")
             return
         }
@@ -338,19 +336,22 @@ class AdDetector(private val service: AccessibilityService) {
         val nodes = ArrayList<AccessibilityNodeInfo>()
         val stats = NodeStats()
         // 类名直方图只在调试浮层开启时统计（默认零开销）
-        collectFromAllWindows(nodes, fgPkg, stats, SettingsManager.debugOverlayEnabled)
+        val frame = roots.collectFromAllWindows(nodes, fgPkg, stats, SettingsManager.debugOverlayEnabled)
+        if (invalidScan()) {
+            recycleAll(nodes)
+            return
+        }
         if (nodes.isEmpty()) {
             onResult("无障碍服务尚未就绪")
             return
         }
 
-        // 页面文本只拼接一次：关键字匹配与倒计时解析共用，避免重复遍历节点树导致主线程卡顿
+        // 页面文本只拼接一次：关键字匹配与倒计时解析共用，避免重复遍历节点树
         val pageText = AdRules.pageTextOf(nodes)
         // 传入“活动窗口屏幕范围”，供“广告角标”等位置敏感特征做过滤。
         // 用窗口根节点边界（与节点坐标同一坐标系），比 displayMetrics 更可靠（横竖屏通用）。
-        val frame = screenFrame()
-        val frameW = frame?.width() ?: 0
-        val frameH = frame?.height() ?: 0
+        val frameW = frame.width()
+        val frameH = frame.height()
         // 一轮快照：浮层、闸门、截图判据统一从这里读，不再各取各的中间变量。
         val snapshot = DetectionSnapshot(
             fgPkg = fgPkg,
@@ -581,6 +582,10 @@ class AdDetector(private val service: AccessibilityService) {
                 recycleAll(nodes)
                 return
             }
+            if (invalidScan() || !actionAllowed()) {
+                recycleAll(nodes)
+                return
+            }
             // 穿山甲广告（角标/“立即领取”触发）与直播样式广告都用更长冷却：
             // 广告被划走后按钮/渲染视图可能残留，若用默认 1500ms 会重复滑动。
             // 敏捷性由上面的“广告上滑链式补扫”保证（窗口内不吃冷却），
@@ -661,75 +666,63 @@ class AdDetector(private val service: AccessibilityService) {
         recycleAll(nodes)
     }
 
-    /**
-     * 当前前台应用的包名：活动窗口 → 聚焦窗口 → rootInActiveWindow。
-     * 用于把检测范围限定在前台应用，丢弃后台应用/系统设置窗口的残留文字。
-     *
-     * `isFocused` 这一级是 2026-10-31 加的回退：小米平板 5（MIUI Pad / Android 13）在
-     * 全屏广告这种状态下实测 `dumpsys window` 的 `mCurrentFocus=null`，很可能**没有任何
-     * 窗口被标成 active**；而原实现只认 `isActive`，于是直接返回 null → 第一道闸门静默
-     * 返回 → 规则与橙色探测全部不执行（表现为“广告跳不过、日志一片空白”）。
-     * 聚焦窗口（isFocused）与活动窗口语义等价，用它兜一层不会放宽安全边界。
-     */
-    private fun foregroundPackage(): String? {
-        val windows = try {
-            service.windows
-        } catch (_: Throwable) {
-            emptyList()
-        }
-        for (w in windows) {
-            if (w.isActive) {
-                w.root?.packageName?.toString()?.let { if (it.isNotEmpty()) return it }
-            }
-        }
-        for (w in windows) {
-            if (w.isFocused) {
-                w.root?.packageName?.toString()?.let { if (it.isNotEmpty()) return it }
-            }
-        }
-        return try {
-            service.rootInActiveWindow?.packageName?.toString()
-        } catch (_: Throwable) {
-            null
-        }
-    }
+    /** 缓存只活一轮，含查询失败的窗口，避免同一轮重复跨进程查询。 */
+    private inner class WindowRoots(private val windows: List<AccessibilityWindowInfo>) {
+        private val roots = mutableMapOf<Int, AccessibilityNodeInfo?>()
+        private val fallback by lazy { service.rootInActiveWindow }
 
-    /**
-     * 当前“屏幕范围”：活动应用窗口根节点的边界（与节点坐标同一坐标系）。
-     * 用于给“广告角标”等位置敏感特征做过滤；横竖屏都正确。
-     * 找不到活动应用窗口时退回 displayMetrics 的宽高。
-     */
-    /**
-     * 当前“屏幕范围”：活动应用窗口根节点的边界（与节点坐标同一坐标系），
-     * 用于给“广告角标”等位置敏感特征做过滤；横竖屏都正确。
-     * 找不到活动应用窗口时退回 displayMetrics 的宽高。
-     *
-     * 注（2026-10-31）：曾怀疑小米平板上“窗口方向 ≠ 显示器方向”，加过一层方向一致性校验，
-     * 但用户确认当时**确实竖屏测试过**（日志里的 `sparse=true` 是竖屏下的正常判定），
-     * 属于误判，已回退 —— 保持“窗口根节点边界优先”的原始行为，
-     * 只把 `frame=WxH` 打进 scan 日志，便于以后一眼看出当时是横屏还是竖屏。
-     */
-    private fun screenFrame(): Rect? {
-        val windows = try {
-            service.windows
-        } catch (_: Throwable) {
-            emptyList()
+        private fun rootOf(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+            if (invalidScan()) return null
+            if (window.id !in roots) roots[window.id] = window.root
+            return roots[window.id]
         }
-        for (w in windows) {
-            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION || !w.isActive) continue
-            val root = w.root ?: continue
-            try {
-                val r = Rect()
-                root.getBoundsInScreen(r)
-                if (!r.isEmpty) return r
-            } finally {
-                @Suppress("DEPRECATION")
-                try { root.recycle() } catch (_: Throwable) {}
+
+        // 小米平板全屏广告可能没有 active 窗口，保留 focused 和活动根节点两级兜底。
+        fun foregroundPackage(): String? {
+            for (window in windows.filter { it.isActive } + windows.filter { it.isFocused }) {
+                rootOf(window)?.packageName?.toString()?.takeIf { it.isNotEmpty() }?.let { return it }
             }
+            return if (invalidScan()) null else fallback?.packageName?.toString()
         }
-        // 兜底：用资源里的屏幕尺寸
-        val dm = service.resources.displayMetrics
-        return Rect(0, 0, dm.widthPixels, dm.heightPixels)
+
+        /**
+         * 收集当前可见的交互窗口节点，只保留两类：
+         * 1) 活动窗口（广告弹窗、穿山甲广告 Activity 通常是活动窗口）
+         * 2) 与前台应用同包名的窗口（同应用内的弹窗/WebView 浮层）
+         * 丢弃后台应用/系统设置窗口里残留的广告文字，避免在非播放场景误触发滑动/点击。
+         */
+        fun collectFromAllWindows(
+            out: MutableList<AccessibilityNodeInfo>,
+            fgPkg: String,
+            stats: NodeStats,
+            collectClasses: Boolean = false,
+        ): Rect {
+            val frame = Rect()
+            for (win in windows) {
+                if (invalidScan()) break
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    win.type != AccessibilityWindowInfo.TYPE_SYSTEM
+                ) continue
+                val root = rootOf(win) ?: continue
+                val pkg = root.packageName?.toString()
+                if (pkg in NON_AD_PACKAGES || (!win.isActive && pkg != fgPkg)) continue
+                // 复用已获取的活动窗口根节点，避免 screenFrame 再次阻塞在 getRoot。
+                if (win.isActive && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    root.getBoundsInScreen(frame)
+                }
+                collectNodes(root, out, stats, collectClasses)
+            }
+            if (out.isEmpty() && !invalidScan()) {
+                fallback?.takeIf { it.packageName?.toString() == fgPkg }?.let {
+                    collectNodes(it, out, stats, collectClasses)
+                }
+            }
+            if (frame.isEmpty) {
+                val dm = service.resources.displayMetrics
+                frame.set(0, 0, dm.widthPixels, dm.heightPixels)
+            }
+            return frame
+        }
     }
 
     /**
@@ -757,7 +750,7 @@ class AdDetector(private val service: AccessibilityService) {
         }
         if (!isWindowStateChange) return
         // 窗口切换延迟重扫只在支持的短剧/视频 App 内做（广告文案常晚 1~2 帧渲染）；
-        // 通用模式下其它 App 不做额外重扫，减少误触与主线程开销。
+        // 通用模式下其它 App 不做额外重扫，减少误触与遍历开销。
         if (fgPkg !in SettingsManager.supportedPackagesList()) return
         scheduleRetry(RETRY_DELAY_MS, "窗口切换")
     }
@@ -871,7 +864,7 @@ class AdDetector(private val service: AccessibilityService) {
                 val stack = ArrayDeque<AccessibilityNodeInfo>()
                 stack.add(root)
                 while (stack.isNotEmpty() && !found) {
-                    if (isDragging) return
+                    if (invalidScan()) return
                     val node = stack.removeLast()
                     visited.add(node)
                     if (!node.isVisibleToUser) continue
@@ -976,7 +969,7 @@ class AdDetector(private val service: AccessibilityService) {
      * - 像素统计放到后台线程（getPixels 按行采样），不占主线程。
      */
     private fun requestOrangeProbe(hintWanted: Boolean = false, pillarWanted: Boolean = false) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || invalidScan()) return
         val now = SystemClock.uptimeMillis()
         if (!probe.allowsRequest(now)) return
         probe.markRequested(now, hintWanted, pillarWanted)
@@ -991,6 +984,10 @@ class AdDetector(private val service: AccessibilityService) {
                         var pillar = PillarboxEvidence.failure("截图解析失败")
                         try {
                             val hw = result.hardwareBuffer
+                            if (closed) {
+                                hw.close()
+                                return
+                            }
                             val bmp = Bitmap.wrapHardwareBuffer(hw, result.colorSpace)
                             if (bmp != null) {
                                 // 排查色彩管线：缓冲区格式 / 色彩空间 / 位图配置
@@ -1169,6 +1166,7 @@ class AdDetector(private val service: AccessibilityService) {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0, SWIPE_DURATION_MS)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        if (invalidScan() || !actionAllowed()) return false
         return service.dispatchGesture(gesture, null, null)
     }
 
@@ -1208,8 +1206,8 @@ class AdDetector(private val service: AccessibilityService) {
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.add(root)
         while (stack.isNotEmpty()) {
-            // 拖动悬浮球已开始：立即中止本次检测，把主线程让给拖动
-            if (isDragging) return
+            // 拖动悬浮球已开始：立即中止本次检测，丢弃本轮结果
+            if (invalidScan()) return
             val node = stack.removeLast()
             if (!node.isVisibleToUser) continue
             stats.visibleNodeCount++
@@ -1230,7 +1228,7 @@ class AdDetector(private val service: AccessibilityService) {
             if (node.isScrollable) {
                 stats.hasScrollableContent = true
             }
-            // 只保留“带文字/内容描述”或“带资源 id”的节点，可大幅减少节点数与主线程开销（拖动悬浮球更跟手）。
+            // 只保留“带文字/内容描述”或“带资源 id”的节点，可大幅减少节点数与遍历开销（拖动悬浮球更跟手）。
             // 必须额外保留带资源 id 的节点：直播样式广告的渲染视图（TextureView
             // `ttlive_player_render_view`）没有任何文字，只能靠资源 id 识别（见 AdRules.hasAdRenderView）。
             // 同理必须保留 TextureView 类节点：2026-10 的试玩/游戏广告把创意画在**没有 id 的**
@@ -1245,40 +1243,6 @@ class AdDetector(private val service: AccessibilityService) {
             for (i in 0 until node.childCount) {
                 stack.add(node.getChild(i) ?: continue)
             }
-        }
-    }
-
-    /**
-     * 收集当前可见的交互窗口节点，只保留两类：
-     * 1) 活动窗口（广告弹窗、穿山甲广告 Activity 通常是活动窗口）
-     * 2) 与前台应用同包名的窗口（同应用内的弹窗/WebView 浮层）
-     * 丢弃后台应用/系统设置窗口里残留的广告文字，避免在非播放场景误触发滑动/点击。
-     */
-    private fun collectFromAllWindows(
-        out: MutableList<AccessibilityNodeInfo>,
-        fgPkg: String,
-        stats: NodeStats,
-        collectClasses: Boolean = false,
-    ) {
-        val windows = try {
-            service.windows
-        } catch (_: Throwable) {
-            emptyList()
-        }
-        for (win in windows) {
-            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
-                win.type != AccessibilityWindowInfo.TYPE_SYSTEM
-            ) continue
-            val root = win.root ?: continue
-            val pkg = root.packageName?.toString()
-            // 跳过系统界面/自身窗口：通知栏里会出现我们的通知文案，避免误判成广告点击
-            if (pkg in NON_AD_PACKAGES) continue
-            if (!win.isActive && pkg != fgPkg) continue
-            collectNodes(root, out, stats, collectClasses)
-        }
-        // 兜底：某些设备上 windows 列表为空时退回活动窗口
-        if (out.isEmpty()) {
-            service.rootInActiveWindow?.let { collectNodes(it, out, stats, collectClasses) }
         }
     }
 

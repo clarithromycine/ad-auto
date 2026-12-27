@@ -226,7 +226,7 @@ class ScreenshotBudget(
 /**
  * 截图探测的传输层：请求节流、飞行中防重入、结果发布与新鲜度。
  *
- * 字段跨两个线程（主线程请求 / 探测线程回调），所以是 `@Volatile` 的。
+ * 字段跨两个线程（扫描线程请求 / 探测线程回调），所以是 `@Volatile` 的。
  * 这里的判定（[isFresh] / [allowsRetry]）都不读系统时钟，`now` 由调用方传入。
  */
 class ScreenshotProbe(

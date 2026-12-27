@@ -22,6 +22,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        detector?.close()
         detector = AdDetector(this)
         // 不依赖无障碍事件的周期性检测：横屏静止广告可能一个事件都不发，
         // 没有这个看门狗服务就会彻底停摆（实测 logcat 静默 10 分钟以上）。
@@ -50,7 +51,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
         ) {
             FloatingBallService.instance?.cancelPendingLongPress()
         }
-        detector?.onAccessibilityEvent(event)
+        detector?.onAccessibilityEvent(event.eventType)
     }
 
     override fun onInterrupt() {
@@ -58,7 +59,8 @@ class AdSkipAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        detector?.stopWatchdog()
+        detector?.close()
+        detector = null
         instance = null
         super.onDestroy()
     }
